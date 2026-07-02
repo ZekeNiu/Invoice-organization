@@ -62,7 +62,7 @@ class OrganizerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app = make_app(Path(tmp))
             text = "2022-03-17 Doc_0/Document.xml 开票日期:2026年06月29日 北京南站 上海虹桥站 G14 2026年06月26日 11:00开 中国铁路"
-            analysis = organize.analyze_content(app, "26319166100008343118.ofd", text)
+            analysis = organize.analyze_content(app, "99990000111122223333.ofd", text)
 
             self.assertEqual(analysis.category, "高铁")
             self.assertEqual(organize.best_business_date(analysis), "20260626")
@@ -75,11 +75,11 @@ class OrganizerTests(unittest.TestCase):
             project.mkdir()
             zip_path = project / "rail.zip"
             with zipfile.ZipFile(zip_path, "w") as zf:
-                zf.writestr("26319166100008343118.pdf", b"not a real pdf")
+                zf.writestr("99990000111122223333.pdf", b"not a real pdf")
                 with tempfile.TemporaryDirectory() as ofd_tmp:
-                    ofd_path = Path(ofd_tmp) / "26319166100008343118.ofd"
+                    ofd_path = Path(ofd_tmp) / "99990000111122223333.ofd"
                     write_fake_ofd(ofd_path, "中国铁路 乘车日期2026年06月26日 北京南站 上海虹桥站 G14 二等座")
-                    zf.write(ofd_path, "26319166100008343118.ofd")
+                    zf.write(ofd_path, "99990000111122223333.ofd")
 
             organize.process_single_file(app, zip_path, project)
 
@@ -108,6 +108,40 @@ class OrganizerTests(unittest.TestCase):
             self.assertTrue((manual / "人工保留.pdf").exists())
             self.assertTrue((original / "原始.zip").exists())
             self.assertTrue((project / "交通" / "机票" / "机票.pdf").exists())
+
+    def test_preview_execute_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            app = make_app(base)
+            project = base / "20260622项目"
+            project.mkdir()
+            source = project / "机票.pdf"
+            source.write_bytes(b"not a real pdf")
+
+            plan = organize.build_plan(app)
+            self.assertEqual(len(plan["items"]), 1)
+            self.assertTrue(source.exists())
+            self.assertIn("交通/机票", plan["items"][0]["target_folder"])
+
+            run = organize.execute_plan(app, plan)
+            self.assertEqual(run["actions"][0]["status"], "done")
+            target = Path(run["actions"][0]["target_path"])
+            self.assertTrue(target.exists())
+            self.assertFalse(source.exists())
+
+            report = organize.rollback_run(run)
+            self.assertEqual(report["actions"][0]["status"], "done")
+            self.assertTrue(source.exists())
+            self.assertFalse(target.exists())
+
+    def test_invoice_fields_build_invoice_key(self) -> None:
+        text = "发票号码:88880000111122223333 开票日期:2026年06月23日 价税合计（小写）¥960.00 销售方信息 名称:示例航空公司"
+        fields = organize.extract_invoice_fields(text)
+        key = organize.build_invoice_key(fields)
+
+        self.assertEqual(fields["invoice_number"], "88880000111122223333")
+        self.assertEqual(fields["invoice_date"], "20260623")
+        self.assertIn("960.00", key)
 
 
 if __name__ == "__main__":

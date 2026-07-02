@@ -85,6 +85,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "management_folders": ["待确认", "原始压缩包"],
     "move_unreadable_to_pending": True,
+    "ocr": {
+        "enabled": False,
+        "conda_exe": r"D:\Application\Anaconda\Scripts\conda.exe",
+        "env_name": "invoice_ocr",
+        "cache_dir": ".invoice_cache/ocr"
+    },
     "zip": {
         "max_files": 200,
         "max_single_file_mb": 50,
@@ -234,6 +240,8 @@ class FileAnalysis:
     cities: list[str] = field(default_factory=list)
     detail: str = ""
     scores: dict[str, int] = field(default_factory=dict)
+    invoice_fields: dict[str, str] = field(default_factory=dict)
+    invoice_key: str = ""
     pending_reasons: list[str] = field(default_factory=list)
 
 
@@ -251,6 +259,29 @@ class DateEvidence:
     service_dates: list[str] = field(default_factory=list)
     invoice_dates: list[str] = field(default_factory=list)
     other_dates: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PlanItem:
+    id: str
+    action: str
+    source_path: str
+    project_dir: str
+    target_folder: str
+    target_name: str
+    target_path: str
+    category: str
+    confidence: str
+    score: int
+    business_date: str = ""
+    invoice_date: str = ""
+    cities: list[str] = field(default_factory=list)
+    amount: str = ""
+    invoice_number: str = ""
+    invoice_key: str = ""
+    duplicate: bool = False
+    reasons: list[str] = field(default_factory=list)
+    selected: bool = True
 
 
 @dataclass
@@ -789,6 +820,54 @@ def extract_detail(category: str, text: str, filename: str = "") -> str:
     return ""
 
 
+def extract_invoice_fields(text: str) -> dict[str, str]:
+    compact = re.sub(r"\s+", " ", text or "")
+    fields: dict[str, str] = {}
+
+    patterns = {
+        "invoice_number": [
+            r"发票号码\s*[:：]?\s*([0-9]{8,30})",
+            r"发票号\s*[:：]?\s*([0-9]{8,30})",
+        ],
+        "amount": [
+            r"价税合计[（(]小写[）)]?\s*[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)",
+            r"小写[）)]?\s*[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)",
+            r"合\s*计\s*[¥￥]?\s*[0-9]+(?:\.[0-9]{1,2})?\s*[¥￥]\s*([0-9]+(?:\.[0-9]{1,2})?)",
+        ],
+        "buyer": [
+            r"购买方信息\s*名称\s*[:：]?\s*([^统一纳税销售]{4,80})",
+            r"购买方名称\s*[:：]?\s*([^\n\r]{4,80})",
+            r"名称\s*[:：]?\s*(北京言鼎[^\s]{0,30})",
+        ],
+        "seller": [
+            r"销售方信息\s*名称\s*[:：]?\s*([^统一纳税购买]{4,80})",
+            r"销售方名称\s*[:：]?\s*([^\n\r]{4,80})",
+        ],
+    }
+    for key, candidates in patterns.items():
+        for pattern in candidates:
+            match = re.search(pattern, compact)
+            if match:
+                fields[key] = sanitize_note(match.group(1))[:80]
+                break
+
+    evidence = extract_date_evidence(compact)
+    invoice_date = choose_best_date(evidence.invoice_dates)
+    if invoice_date:
+        fields["invoice_date"] = invoice_date
+    return fields
+
+
+def build_invoice_key(fields: dict[str, str]) -> str:
+    invoice_number = fields.get("invoice_number", "")
+    invoice_date = fields.get("invoice_date", "")
+    amount = fields.get("amount", "")
+    seller = fields.get("seller", "")
+    if invoice_number and invoice_date:
+        return "|".join([invoice_number, invoice_date, amount, seller])
+    return ""
+
+
 def analyze_content(app: App, filename: str, text: str, context_text: str = "") -> FileAnalysis:
     combined_text = "\n".join(x for x in [text, context_text] if x)
     combined = f"{filename}\n{combined_text}"
@@ -811,6 +890,7 @@ def analyze_content(app: App, filename: str, text: str, context_text: str = "") 
         reasons.append(f"附件内容与邮件/同包上下文分类冲突: {file_only.category} vs {context_only.category}")
 
     detail = extract_detail(overall.category, combined_text, filename)
+    invoice_fields = extract_invoice_fields(combined_text)
     return FileAnalysis(
         category=overall.category,
         folder=overall.folder,
@@ -824,12 +904,20 @@ def analyze_content(app: App, filename: str, text: str, context_text: str = "") 
         cities=cities,
         detail=detail,
         scores=overall.scores,
+        invoice_fields=invoice_fields,
+        invoice_key=build_invoice_key(invoice_fields),
         pending_reasons=reasons
     )
 
 
 def analyze_file(app: App, path: Path, context_text: str = "") -> FileAnalysis:
     text = extract_text(path, app) if path.suffix.lower() in TEXT_INVOICE_EXTS else ""
+    if not text and app.cfg.get("ocr", {}).get("enabled", False):
+        try:
+            from ocr_support import extract_text_with_ocr
+            text = extract_text_with_ocr(path, app.base_dir, app.cfg.get("ocr", {}), logger=app.logger)
+        except Exception as exc:
+            app.logger.warning(f"OCR 兜底失败: {path.name} — {exc}")
     analysis = analyze_content(app, path.name, text, context_text=context_text)
 
     if path.suffix.lower() in TEXT_INVOICE_EXTS and not text and app.cfg.get("move_unreadable_to_pending", True):
@@ -1139,6 +1227,250 @@ def process_single_file(app: App, filepath: Path, parent: Path, source: str = "l
         return
 
     move_invoice_file(app, filepath, parent, source=source, context_text=context_text)
+
+
+# ============================================================
+# 结构化预览、执行、回滚
+# ============================================================
+
+def plan_item_to_dict(item: PlanItem) -> dict[str, Any]:
+    return {
+        "id": item.id,
+        "action": item.action,
+        "source_path": item.source_path,
+        "project_dir": item.project_dir,
+        "target_folder": item.target_folder,
+        "target_name": item.target_name,
+        "target_path": item.target_path,
+        "category": item.category,
+        "confidence": item.confidence,
+        "score": item.score,
+        "business_date": item.business_date,
+        "invoice_date": item.invoice_date,
+        "cities": item.cities,
+        "amount": item.amount,
+        "invoice_number": item.invoice_number,
+        "invoice_key": item.invoice_key,
+        "duplicate": item.duplicate,
+        "reasons": item.reasons,
+        "selected": item.selected,
+    }
+
+
+def plan_item_from_dict(data: dict[str, Any]) -> PlanItem:
+    return PlanItem(
+        id=str(data.get("id", "")),
+        action=str(data.get("action", "move_file")),
+        source_path=str(data.get("source_path", "")),
+        project_dir=str(data.get("project_dir", "")),
+        target_folder=str(data.get("target_folder", "其他")),
+        target_name=str(data.get("target_name", "")),
+        target_path=str(data.get("target_path", "")),
+        category=str(data.get("category", "其他")),
+        confidence=str(data.get("confidence", "低")),
+        score=int(data.get("score", 0) or 0),
+        business_date=str(data.get("business_date", "")),
+        invoice_date=str(data.get("invoice_date", "")),
+        cities=list(data.get("cities", []) or []),
+        amount=str(data.get("amount", "")),
+        invoice_number=str(data.get("invoice_number", "")),
+        invoice_key=str(data.get("invoice_key", "")),
+        duplicate=bool(data.get("duplicate", False)),
+        reasons=list(data.get("reasons", []) or []),
+        selected=bool(data.get("selected", True)),
+    )
+
+
+def analyze_plan_file(app: App, filepath: Path, parent: Path, index: int) -> Optional[PlanItem]:
+    if not filepath.exists() or not filepath.is_file():
+        return None
+    if filepath.suffix.lower() == ".zip":
+        target_folder = "原始压缩包"
+        dest_dir = folder_path(parent, target_folder)
+        target_name = make_preferred_filename(dest_dir, filepath, target_folder)
+        target_path = str(dest_dir / target_name)
+        return PlanItem(
+            id=f"local-{index:04d}",
+            action="process_zip",
+            source_path=str(filepath),
+            project_dir=str(parent),
+            target_folder=target_folder,
+            target_name=target_name,
+            target_path=target_path,
+            category="压缩包",
+            confidence="中",
+            score=0,
+            reasons=["ZIP 会在执行时解压，原始压缩包会保留到原始压缩包目录。"],
+            selected=False,
+        )
+
+    if filepath.suffix.lower() not in TEXT_INVOICE_EXTS:
+        return None
+
+    analysis = analyze_file(app, filepath)
+    sha = ""
+    try:
+        sha = file_sha256(filepath)
+    except Exception as exc:
+        analysis.pending_reasons.append(f"无法计算哈希: {exc}")
+    duplicate_info = duplicate_info_for(app, sha, filepath)
+    if duplicate_info:
+        analysis.pending_reasons.append(f"疑似重复，首次归档位置: {duplicate_info.get('path', '')}")
+
+    if analysis.pending_reasons:
+        target_folder = "待确认"
+        duplicate_prefix = "重复" if duplicate_info else "待确认"
+    else:
+        target_folder = analysis.folder
+        duplicate_prefix = ""
+    dest_dir = folder_path(parent, target_folder)
+    target_name = make_preferred_filename(dest_dir, filepath, target_folder, duplicate_prefix=duplicate_prefix, analysis=analysis)
+    target_path = str(dest_dir / target_name)
+    return PlanItem(
+        id=f"local-{index:04d}",
+        action="move_file",
+        source_path=str(filepath),
+        project_dir=str(parent),
+        target_folder=target_folder,
+        target_name=target_name,
+        target_path=target_path,
+        category=analysis.category,
+        confidence=analysis.confidence,
+        score=analysis.score,
+        business_date=best_business_date(analysis) or "",
+        invoice_date=analysis.invoice_fields.get("invoice_date", ""),
+        cities=analysis.cities,
+        amount=analysis.invoice_fields.get("amount", ""),
+        invoice_number=analysis.invoice_fields.get("invoice_number", ""),
+        invoice_key=analysis.invoice_key,
+        duplicate=bool(duplicate_info),
+        reasons=analysis.pending_reasons,
+    )
+
+
+def build_plan(app: App) -> dict[str, Any]:
+    items: list[PlanItem] = []
+    if not app.base_dir.exists():
+        return {"version": 1, "created_at": now_str(), "base_dir": str(app.base_dir), "items": []}
+
+    counter = 1
+    for folder in sorted(app.base_dir.iterdir()):
+        if not folder.is_dir() or folder.name in app.exclude_folders:
+            continue
+        if not get_folder_date(folder.name):
+            continue
+        for file_path in collect_loose_files(app, folder):
+            item = analyze_plan_file(app, file_path, folder, counter)
+            if item:
+                items.append(item)
+                counter += 1
+    return {
+        "version": 1,
+        "created_at": now_str(),
+        "base_dir": str(app.base_dir),
+        "items": [plan_item_to_dict(item) for item in items],
+    }
+
+
+def write_json_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_json_file(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def execute_plan(app: App, plan: dict[str, Any]) -> dict[str, Any]:
+    run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")
+    run: dict[str, Any] = {
+        "version": 1,
+        "run_id": run_id,
+        "created_at": now_str(),
+        "base_dir": str(app.base_dir),
+        "actions": [],
+    }
+
+    for raw_item in plan.get("items", []):
+        item = plan_item_from_dict(raw_item)
+        if not item.selected:
+            continue
+        source = Path(item.source_path)
+        action: dict[str, Any] = {
+            "id": item.id,
+            "action": item.action,
+            "source_path": str(source),
+            "target_path": item.target_path,
+            "status": "pending",
+            "error": "",
+        }
+        try:
+            if not source.exists():
+                raise FileNotFoundError(str(source))
+
+            if item.action == "process_zip":
+                before = source.exists()
+                process_single_file(app, source, Path(item.project_dir), source="plan")
+                action["status"] = "done" if before and not source.exists() else "done"
+                action["note"] = "ZIP 已由整理引擎处理，具体解压文件以日志和哈希状态为准。"
+            else:
+                target = Path(item.target_path)
+                if not target.name:
+                    target = folder_path(Path(item.project_dir), item.target_folder) / sanitize_filename(item.target_name or source.name)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                final_target = unique_path(target.parent, target.name)
+                sha = file_sha256(source)
+                shutil.move(str(source), str(final_target))
+                record_hash(app, sha, final_target, "plan")
+                action["target_path"] = str(final_target)
+                action["status"] = "done"
+            save_state(app)
+        except Exception as exc:
+            action["status"] = "error"
+            action["error"] = f"{type(exc).__name__}: {exc}"
+        run["actions"].append(action)
+
+    run_dir = app.base_dir / "organize_runs"
+    write_json_file(run_dir / f"{run_id}.json", run)
+    return run
+
+
+def rollback_run(run: dict[str, Any]) -> dict[str, Any]:
+    report = {
+        "version": 1,
+        "rolled_back_at": now_str(),
+        "run_id": run.get("run_id", ""),
+        "actions": [],
+    }
+    for action in reversed(run.get("actions", [])):
+        source = Path(str(action.get("source_path", "")))
+        target = Path(str(action.get("target_path", "")))
+        result = {
+            "id": action.get("id", ""),
+            "source_path": str(source),
+            "target_path": str(target),
+            "status": "pending",
+            "error": "",
+        }
+        try:
+            if action.get("status") != "done":
+                result["status"] = "skipped"
+                result["error"] = "原动作未成功。"
+            elif not target.exists():
+                result["status"] = "skipped"
+                result["error"] = "目标文件不存在，可能已被手动移动。"
+            elif source.exists():
+                result["status"] = "skipped"
+                result["error"] = "源路径已存在，避免覆盖。"
+            else:
+                source.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(target), str(source))
+                result["status"] = "done"
+        except Exception as exc:
+            result["status"] = "error"
+            result["error"] = f"{type(exc).__name__}: {exc}"
+        report["actions"].append(result)
+    return report
 
 
 # ============================================================
@@ -1585,6 +1917,9 @@ def scan_local_folders(app: App) -> None:
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="报销发票自动整理工具")
     parser.add_argument("--dry-run", action="store_true", help="只预览将要移动的文件，不写入文件或状态")
+    parser.add_argument("--preview-json", help="生成结构化预览 JSON，不移动文件")
+    parser.add_argument("--execute", help="执行指定预览 JSON 中勾选的移动动作")
+    parser.add_argument("--rollback", help="按指定运行清单 JSON 回滚")
     return parser.parse_args(argv)
 
 
@@ -1593,6 +1928,31 @@ def main(argv: Optional[list[str]] = None) -> int:
     app = make_app(dry_run=args.dry_run)
     if not app.dry_run:
         app.base_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.preview_json:
+        plan = build_plan(app)
+        write_json_file(Path(args.preview_json), plan)
+        app.logger.info(f"已生成结构化预览: {args.preview_json}，项目数={len(plan.get('items', []))}")
+        return 0
+
+    if args.execute:
+        plan = load_json_file(Path(args.execute))
+        run = execute_plan(app, plan)
+        done = sum(1 for action in run.get("actions", []) if action.get("status") == "done")
+        errors = sum(1 for action in run.get("actions", []) if action.get("status") == "error")
+        app.logger.info(f"执行完成: {run.get('run_id')}，成功={done}，错误={errors}")
+        return 0 if errors == 0 else 1
+
+    if args.rollback:
+        run = load_json_file(Path(args.rollback))
+        report = rollback_run(run)
+        done = sum(1 for action in report.get("actions", []) if action.get("status") == "done")
+        skipped = sum(1 for action in report.get("actions", []) if action.get("status") == "skipped")
+        errors = sum(1 for action in report.get("actions", []) if action.get("status") == "error")
+        report_path = Path(args.rollback).with_suffix(".rollback.json")
+        write_json_file(report_path, report)
+        app.logger.info(f"回滚完成: 成功={done}，跳过={skipped}，错误={errors}，报告={report_path}")
+        return 0 if errors == 0 else 1
 
     app.logger.info("=" * 60)
     app.logger.info("报销文件整理开始 v5.2")

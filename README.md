@@ -12,7 +12,18 @@ Create your local configuration by copying `config.example.json` to `config.json
 
 ```powershell
 python organize.py --dry-run
+python organize.py --preview-json previews/latest.json
+python organize.py --execute previews/latest.json
+python organize.py --rollback organize_runs/run_YYYYMMDD_HHMMSS.json
 python -m unittest
 ```
 
 The batch launcher `run_organize.bat` checks the QQ Mail authorization code and runs the organizer.
+
+## GUI
+
+Run `run_gui.bat` to open the local browser-based review UI. The GUI scans local loose invoices and `待确认`, lets you edit target folders and names, executes confirmed moves, and can roll back a recorded run.
+
+## OCR
+
+OCR is optional and disabled by default. If you need OCR fallback for scanned PDFs or image invoices, run `setup_ocr_env.bat` to create an Anaconda environment named `invoice_ocr`, then enable OCR in your local `config.json`.

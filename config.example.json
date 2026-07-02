@@ -33,6 +33,12 @@
         "原始压缩包"
     ],
     "move_unreadable_to_pending": true,
+    "ocr": {
+        "enabled": false,
+        "conda_exe": "D:\\Application\\Anaconda\\Scripts\\conda.exe",
+        "env_name": "invoice_ocr",
+        "cache_dir": ".invoice_cache/ocr"
+    },
     "zip": {
         "max_files": 200,
         "max_single_file_mb": 50,
