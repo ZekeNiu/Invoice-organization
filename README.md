@@ -18,12 +18,22 @@ python organize.py --rollback organize_runs/run_YYYYMMDD_HHMMSS.json
 python -m unittest
 ```
 
-The batch launcher `run_organize.bat` checks the QQ Mail authorization code and runs the organizer.
+The batch launcher `run_organize.bat` is the command-line automatic organizer. It checks the QQ Mail authorization code and may ask for it only when `QQ_MAIL_AUTH_CODE` is missing from the Windows user environment.
 
 ## GUI
 
-Run `run_gui.bat` to open the local browser-based review UI. The GUI scans local loose invoices and `待确认`, lets you edit target folders and names, executes confirmed moves, and can roll back a recorded run.
+Run `setup_gui_env.bat` once to create the independent Anaconda environment `invoice_gui`.
+
+Then run `run_gui.bat` to open the local browser-based review UI at `http://localhost:8501`. The GUI launcher uses only the `invoice_gui` environment and does not ask for the QQ Mail authorization code. If a browser does not open automatically, visit `http://localhost:8501` manually.
+
+The GUI scans local loose invoices and `待确认`, lets you edit target folders and names, executes confirmed moves, and can roll back a recorded run. Email access should only happen from explicit scan/preview actions, not from starting the GUI itself.
+
+Use the launchers for different jobs:
+
+- `run_gui.bat`: browser review UI.
+- `run_organize.bat`: command-line automatic organizer; can check QQ Mail.
+- `setup_auth_code.bat`: one-time QQ Mail IMAP authorization-code setup.
 
 ## OCR
 
-OCR is optional and disabled by default. If you need OCR fallback for scanned PDFs or image invoices, run `setup_ocr_env.bat` to create an Anaconda environment named `invoice_ocr`, then enable OCR in your local `config.json`.
+OCR is optional and disabled by default. It is intentionally separate from the GUI environment. If you need OCR fallback for scanned PDFs or image invoices, run `setup_ocr_env.bat` to create an Anaconda environment named `invoice_ocr`, then enable OCR in your local `config.json`.
