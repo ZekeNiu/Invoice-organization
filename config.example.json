@@ -1,0 +1,42 @@
+{
+    "base_dir": "D:\\Path\\To\\InvoiceFolder",
+    "email": "",
+    "auth_code_env": "QQ_MAIL_AUTH_CODE",
+    "imap_server": "imap.qq.com",
+    "imap_port": 993,
+    "search_mailbox": "INBOX",
+    "skip_history_on_first_run": true,
+    "mark_processed_emails_as_read": true,
+    "max_scan_new_messages": 200,
+    "max_invoice_emails_per_run": 50,
+    "tracking_state_file": "organize_state.json",
+    "log_file": "organize_log.txt",
+    "exclude_folders": [
+        "过往发票"
+    ],
+    "sub_folders": [
+        "交通/高铁",
+        "交通/机票",
+        "交通/打车",
+        "交通/租车",
+        "交通/停车",
+        "交通/加油充电",
+        "交通/货运",
+        "住宿",
+        "快递",
+        "餐饮",
+        "办公物料",
+        "其他"
+    ],
+    "management_folders": [
+        "待确认",
+        "原始压缩包"
+    ],
+    "move_unreadable_to_pending": true,
+    "zip": {
+        "max_files": 200,
+        "max_single_file_mb": 50,
+        "max_total_mb": 300,
+        "max_depth": 2
+    }
+}

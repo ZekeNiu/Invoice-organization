@@ -1,0 +1,38 @@
+# Local private configuration and runtime state
+config.json
+organize_state.json
+organize_log.txt
+*.log
+
+# Generated runtime outputs
+previews/
+organize_runs/
+.invoice_cache/
+__pycache__/
+*.py[cod]
+
+# Real invoice/project data. Keep source code and examples only.
+20*/
+过往发票/
+*.pdf
+*.ofd
+*.xml
+*.zip
+*.jpg
+*.jpeg
+*.png
+*.xlsx
+*.xls
+*.csv
+*.tsv
+
+# Local environments and editor files
+.venv/
+venv/
+env/
+.env
+.env.*
+.idea/
+.vscode/
+*.tmp
+*.bak
